@@ -9,7 +9,7 @@ on:
       - version.txt
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   tag:
@@ -27,3 +27,84 @@ jobs:
         id: tag_release
     outputs:
       release_tag: ${{ steps.tag_release.outputs.release_tag }}
+
+  build-ecr-credential-provider:
+    name: Build ${{ matrix.target }}
+    needs: tag
+    if: ${{ needs.tag.outputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        target:
+          - ecr-credential-provider-linux-amd64
+          - ecr-credential-provider-linux-arm64
+          - ecr-credential-provider-windows-amd64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build ${{ matrix.target }}
+        run: make ${{ matrix.target }}
+      - name: Upload artifact ${{ matrix.target }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release assets
+    needs:
+      - tag
+      - build-ecr-credential-provider
+    if: ${{ needs.tag.outputs.release_tag != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ecr-credential-provider-*
+          merge-multiple: true
+          path: release-assets
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.tag.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="${TAG}"
+
+          # Create release if it doesn't exist
+          if gh release view "$tag" --repo="$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+          else
+            gh release create "$tag" \
+              --repo="$GITHUB_REPOSITORY" \
+              --title="${GITHUB_REPOSITORY#*/} ${tag#v}" \
+              --generate-notes
+          fi
+
+          # Upload assets
+          shopt -s nullglob
+          files=(release-assets/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No assets found to upload."
+            exit 0
+          fi
+
+          for f in "${files[@]}"; do
+            name="$(basename "$f")"
+            # Delete existing asset with same name (idempotent)
+            asset_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq ".assets[] | select(.name==\"$name\").id" || true)"
+            if [ -n "${asset_id:-}" ]; then
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/${asset_id}" || true
+            fi
+            gh release upload "$tag" "$f" --repo="$GITHUB_REPOSITORY"
+          done
